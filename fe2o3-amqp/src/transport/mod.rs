@@ -451,13 +451,21 @@ where
 
         let mut bytesmut = BytesMut::new();
         let max_frame_size = self.framed_write.encoder().max_frame_length();
+        let is_transfer = matches!(item.body, amqp::FrameBody::Transfer { .. });
         let mut encoder = amqp::FrameEncoder::new(max_frame_size);
         encoder.encode(item, &mut bytesmut)?;
 
-        while bytesmut.len() > max_frame_size {
-            let partial = bytesmut.split_to(max_frame_size);
-            let writer = Pin::new(&mut self.framed_write);
-            writer.start_send(partial.freeze())?;
+        // Only a Transfer can be encoded as several complete frames back to back,
+        // all but the last exactly `max_frame_size` long, so only a Transfer is
+        // split here. Any other performative is a single frame; if it is too
+        // large, the length delimited codec rejects it instead of it being cut
+        // mid-frame.
+        if is_transfer {
+            while bytesmut.len() > max_frame_size {
+                let partial = bytesmut.split_to(max_frame_size);
+                let writer = Pin::new(&mut self.framed_write);
+                writer.start_send(partial.freeze())?;
+            }
         }
 
         let writer = Pin::new(&mut self.framed_write);
@@ -613,18 +621,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use bytes::{Bytes, BytesMut};
-    use fe2o3_amqp_types::{performatives::Open, states::ConnectionState};
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_test::io::Builder;
-    use tokio_util::codec::{Encoder, FramedRead, FramedWrite, LengthDelimitedCodec};
+    use std::io;
 
-    use crate::frames::amqp::FrameEncoder;
+    use bytes::{Bytes, BytesMut};
+    use fe2o3_amqp_types::{
+        definitions::{Handle, MIN_MAX_FRAME_SIZE},
+        performatives::{Open, Transfer},
+        states::ConnectionState,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncReadExt;
+    use tokio_test::io::Builder;
+    use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite, LengthDelimitedCodec};
+
+    use crate::frames::amqp::{FrameDecoder, FrameEncoder};
 
     use super::{
         amqp::{Frame, FrameBody},
         protocol_header::ProtocolHeaderCodec,
-        Transport,
+        Error, Transport,
     };
 
     #[tokio::test]
@@ -743,5 +758,135 @@ mod tests {
         let frame = Frame::new(0u16, body);
 
         transport.send(frame).await.unwrap();
+    }
+
+    /// Returns an Open whose frame, including the 4-byte size field, is
+    /// exactly `frame_size` bytes long.
+    fn open_with_frame_size(frame_size: usize) -> Open {
+        for len in 0..frame_size {
+            let open = Open {
+                container_id: "a".repeat(len),
+                hostname: None,
+                max_frame_size: (MIN_MAX_FRAME_SIZE as u32).into(),
+                channel_max: 0.into(),
+                idle_time_out: None,
+                outgoing_locales: None,
+                incoming_locales: None,
+                offered_capabilities: None,
+                desired_capabilities: None,
+                properties: None,
+            };
+            let mut buf = BytesMut::new();
+            FrameEncoder::new(frame_size)
+                .encode(Frame::new(0u16, FrameBody::Open(open.clone())), &mut buf)
+                .unwrap();
+            if buf.len() + 4 == frame_size {
+                return open;
+            }
+        }
+        panic!("no Open encodes to {frame_size} bytes");
+    }
+
+    /// Sends `frame` through a transport bound with the minimum max-frame-size
+    /// and returns the send result and every byte written to the peer.
+    async fn send_with_min_max_frame_size(frame: Frame) -> (Result<(), Error>, Vec<u8>) {
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let mut transport = Transport::bind(local, MIN_MAX_FRAME_SIZE, None);
+        let result = transport.send(frame).await;
+        drop(transport);
+
+        let mut written = Vec::new();
+        remote.read_to_end(&mut written).await.unwrap();
+        (result, written)
+    }
+
+    /// Splits `bytes` into length-prefixed frames, checks that none exceeds
+    /// the minimum max-frame-size and decodes each.
+    fn decode_frames(mut bytes: &[u8]) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        while !bytes.is_empty() {
+            let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert!(size <= MIN_MAX_FRAME_SIZE, "frame of {size} bytes");
+            let mut body = BytesMut::from(&bytes[4..size]);
+            frames.push(FrameDecoder {}.decode(&mut body).unwrap().unwrap());
+            bytes = &bytes[size..];
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn test_open_at_max_frame_size_is_sent_whole() {
+        let open = open_with_frame_size(MIN_MAX_FRAME_SIZE);
+        let frame = Frame::new(0u16, FrameBody::Open(open.clone()));
+
+        let (result, written) = send_with_min_max_frame_size(frame).await;
+        result.unwrap();
+
+        assert_eq!(written.len(), MIN_MAX_FRAME_SIZE);
+        let frames = decode_frames(&written);
+        assert_eq!(frames.len(), 1);
+        match &frames[0].body {
+            FrameBody::Open(decoded) => assert_eq!(decoded, &open),
+            other => panic!("expected an Open frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_open_over_max_frame_size_is_rejected() {
+        let open = open_with_frame_size(MIN_MAX_FRAME_SIZE + 1);
+        let frame = Frame::new(0u16, FrameBody::Open(open));
+
+        let (result, written) = send_with_min_max_frame_size(frame).await;
+
+        match result {
+            Err(Error::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput),
+            other => panic!("expected an InvalidInput IO error, got {other:?}"),
+        }
+        assert!(written.is_empty(), "wrote {} bytes", written.len());
+    }
+
+    #[tokio::test]
+    async fn test_transfer_over_max_frame_size_is_split_into_frames() {
+        let transfer = Transfer {
+            handle: Handle(0),
+            delivery_id: Some(0),
+            delivery_tag: None,
+            message_format: Some(0),
+            settled: Some(false),
+            more: false,
+            rcv_settle_mode: None,
+            state: None,
+            resume: false,
+            aborted: false,
+            batchable: false,
+        };
+        let payload = Bytes::from((0..1500).map(|i| i as u8).collect::<Vec<u8>>());
+        let frame = Frame::new(
+            0u16,
+            FrameBody::Transfer {
+                performative: transfer,
+                payload: payload.clone(),
+            },
+        );
+
+        let (result, written) = send_with_min_max_frame_size(frame).await;
+        result.unwrap();
+
+        let frames = decode_frames(&written);
+        assert!(frames.len() > 1);
+        let mut received = BytesMut::new();
+        for (i, frame) in frames.iter().enumerate() {
+            match &frame.body {
+                FrameBody::Transfer {
+                    performative,
+                    payload,
+                } => {
+                    assert_eq!(performative.more, i + 1 < frames.len());
+                    received.extend_from_slice(payload);
+                }
+                other => panic!("expected a Transfer frame, got {other:?}"),
+            }
+        }
+        assert_eq!(received.freeze(), payload);
     }
 }
