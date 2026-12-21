@@ -109,4 +109,4 @@ chrono = "0.4.30"
 time = "0.3"
 
 # dev only dependencies
-testcontainers = "0.28.0"
+testcontainers = "0.29.2"
